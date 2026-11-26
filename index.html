@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blind Assist</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#000000">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #000; color: #fff;
+    font-family: Arial, sans-serif; text-align: center;
+  }
+  h1 { font-size: 24px; margin: 14px 0 4px; }
+  #status { font-size: 18px; padding: 8px; min-height: 40px; color: #ffd400; }
+  #wrap { position: relative; width: 100%; max-width: 480px; margin: 0 auto; }
+  video { width: 100%; display: block; background: #111; }
+  canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  button {
+    width: 90%; max-width: 440px; margin: 10px 0; padding: 22px;
+    font-size: 24px; font-weight: bold; border: none; border-radius: 14px;
+    color: #000;
+  }
+  #startBtn { background: #00e676; }
+  #stopBtn { background: #ff5252; display: none; }
+  #last { font-size: 22px; padding: 10px; min-height: 60px; }
+</style>
+</head>
+<body>
+  <h1>Blind Assist</h1>
+  <div id="status" role="status" aria-live="polite">Press Start</div>
+
+  <div id="wrap">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div id="last" aria-live="off"></div>
+
+  <button id="startBtn" aria-label="Start object detection">START</button>
+  <button id="stopBtn" aria-label="Stop object detection">STOP</button>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const lastEl = document.getElementById('last');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+
+    let model = null;
+    let stream = null;
+    let running = false;
+    const lastSpoken = {};      // remembers when each message was spoken
+    const REPEAT_AFTER_MS = 5000; // do not repeat same message for 5 seconds
+    const MIN_SCORE = 0.55;       // ignore weak detections
+
+    function setStatus(text) { statusEl.textContent = text; }
+
+    function speak(text) {
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1;
+      u.lang = 'en-IN';
+      window.speechSynthesis.speak(u);
+    }
+
+    function getPosition(cx, width) {
+      const f = cx / width;
+      if (f < 0.33) return 'on your left';
+      if (f > 0.66) return 'on your right';
+      return 'in front';
+    }
+
+    function getDistance(areaFraction) {
+      if (areaFraction > 0.35) return 'very close';
+      if (areaFraction > 0.12) return 'near';
+      return 'far';
+    }
+
+    function drawBoxes(preds) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.lineWidth = 4;
+      ctx.font = '24px Arial';
+      preds.forEach(p => {
+        const [x, y, w, h] = p.bbox;
+        ctx.strokeStyle = '#00e676';
+        ctx.strokeRect(x, y, w, h);
+        ctx.fillStyle = '#00e676';
+        ctx.fillText(p.class, x + 4, y + 26);
+      });
+    }
+
+    async function detectLoop() {
+      if (!running) return;
+      try {
+        const all = await model.detect(video);
+        const preds = all.filter(p => p.score >= MIN_SCORE);
+        drawBoxes(preds);
+
+        const frameArea = video.videoWidth * video.videoHeight;
+        const items = preds.map(p => {
+          const [x, y, w, h] = p.bbox;
+          const area = (w * h) / frameArea;
+          return {
+            name: p.class,
+            pos: getPosition(x + w / 2, video.videoWidth),
+            dist: getDistance(area),
+            area: area
+          };
+        });
+
+        // Biggest (closest) objects first, speak only top 2
+        items.sort((a, b) => b.area - a.area);
+        const top = items.slice(0, 2);
+
+        const now = Date.now();
+        const phrases = [];
+        top.forEach(it => {
+          const msg = `${it.name}, ${it.pos}, ${it.dist}`;
+          const key = `${it.name}|${it.pos}|${it.dist}`;
+          if (!lastSpoken[key] || now - lastSpoken[key] > REPEAT_AFTER_MS) {
+            lastSpoken[key] = now;
+            phrases.push(it.dist === 'very close' ? `Careful. ${msg}` : msg);
+          }
+        });
+
+        if (phrases.length > 0 && !window.speechSynthesis.speaking) {
+          const text = phrases.join('. ');
+          lastEl.textContent = text;
+          speak(text);
+        } else if (top.length === 0) {
+          lastEl.textContent = 'Nothing detected';
+        }
+      } catch (e) {
+        console.error(e);
+      }
+      setTimeout(detectLoop, 600);
+    }
+
+    async function start() {
+      startBtn.disabled = true;
+      setStatus('Starting camera...');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+      } catch (e) {
+        setStatus('Camera not allowed. Please allow camera permission.');
+        speak('Camera not allowed');
+        startBtn.disabled = false;
+        return;
+      }
+
+      if (!model) {
+        setStatus('Loading model, please wait...');
+        speak('Loading, please wait');
+        model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+      }
+
+      running = true;
+      startBtn.style.display = 'none';
+      stopBtn.style.display = 'inline-block';
+      setStatus('Detecting objects...');
+      speak('Blind Assist started');
+      detectLoop();
+    }
+
+    function stop() {
+      running = false;
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      window.speechSynthesis.cancel();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      stopBtn.style.display = 'none';
+      startBtn.style.display = 'inline-block';
+      startBtn.disabled = false;
+      setStatus('Stopped. Press Start');
+      speak('Stopped');
+    }
+
+    startBtn.addEventListener('click', start);
+    stopBtn.addEventListener('click', stop);
+
+    // Offline support
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js');
+    }
+  </script>
+</body>
+</html>
